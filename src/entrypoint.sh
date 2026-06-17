@@ -5,9 +5,6 @@ default_gid=0
 default_unprivileged_user=certbot
 default_unprivileged_group=certbot
 
-if [ "$DEBUG" = "true" ]; then
-    set -x
-fi
 
 ################################################################################
 # Functions
@@ -25,27 +22,21 @@ debug_print() {
 }
 
 configure_uid_and_gid() {
-    debug_print "Preparing environment for $PUID:$PGID..."
+    debug_print "Setting up user/group $PUID:$PGID..."
 
-    # Handle existing user with the same UID
     if id -u "${PUID}" >/dev/null 2>&1; then
         old_user=$(id -nu "${PUID}")
-        debug_print "UID ${PUID} already exists for user ${old_user}. Moving to a new UID."
         usermod -u "999${PUID}" "${old_user}"
     fi
 
-    # Handle existing group with the same GID
     if getent group "${PGID}" >/dev/null 2>&1; then
         old_group=$(getent group "${PGID}" | cut -d: -f1)
-        debug_print "GID ${PGID} already exists for group ${old_group}. Moving to a new GID."
         groupmod -g "999${PGID}" "${old_group}"
     fi
 
-    # Change UID and GID of  run_as user and group
     usermod -u "${PUID}" "${default_unprivileged_user}" 2>&1 >/dev/null || echo "Error changing user ID."
     groupmod -g "${PGID}" "${default_unprivileged_user}" 2>&1 >/dev/null || echo "Error changing group ID."
 
-    # Ensure the correct permissions are set for all required directories
     chown -R "${default_unprivileged_user}:${default_unprivileged_group}" \
         /etc/letsencrypt \
         /var/lib/letsencrypt \
@@ -53,12 +44,13 @@ configure_uid_and_gid() {
         /opt/certbot
 }
 
-configure_windows_file_permissions() {
+fix_certbot_permissions() {
     # Permissions must be created after volumes have been mounted; otherwise, windows file system permissions will override
     # the permissions set within the container.
     mkdir -p /etc/letsencrypt/accounts /var/log/letsencrypt /var/lib/letsencrypt
     chmod 755 /etc/letsencrypt /var/lib/letsencrypt
-    chmod 700 /etc/letsencrypt/accounts /var/log/letsencrypt
+    chmod -R 700 /etc/letsencrypt/accounts
+    chmod 700 /var/log/letsencrypt
 }
 
 # Workaround https://github.com/microsoft/wsl/issues/12250 by replacing symlinks with direct copies of the files they
@@ -88,6 +80,23 @@ is_default_privileges() {
     [ "${PUID:-$default_uid}" = "$default_uid" ] && [ "${PGID:-$default_gid}" = "$default_gid" ]
 }
 
+clean_archive() {
+    FIRST_DOMAIN=$(echo "$CERTBOT_DOMAINS" | cut -d',' -f1 | tr -d ' ' | sed 's/^\*\.//')
+    archive_dir="/etc/letsencrypt/archive/$FIRST_DOMAIN"
+    if [ -d "$archive_dir" ]; then
+        for prefix in cert chain fullchain privkey; do
+            latest=$(ls "$archive_dir/${prefix}"*.pem 2>/dev/null | sort -t"$prefix" -k2 -n | tail -1)
+            for f in "$archive_dir/${prefix}"*.pem; do
+                [ -f "$f" ] || continue
+                if [ "$f" != "$latest" ]; then
+                    rm -f "$f"
+                    debug_print "Cleaned old archive: $(basename "$f")"
+                fi
+            done
+        done
+    fi
+}
+
 run_certbot() {
     # Ensure the log directory is set to 700
     chmod 700 /var/log/letsencrypt
@@ -99,9 +108,6 @@ run_certbot() {
         certbot_cmd="su-exec ${default_unprivileged_user} certbot"
     fi
 
-    debug_print "Running certbot with command: $certbot_cmd"
-
-    # Add -v flag if DEBUG is enabled
     debug_flag=""
     [ "$DEBUG" = "true" ] && debug_flag="-v"
 
@@ -119,12 +125,16 @@ run_certbot() {
         --preferred-chain="ISRG Root X1"
     exit_code=$?
     if [ $exit_code -ne 0 ]; then
-        echo "Error: certbot command failed with exit code $exit_code"
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] ❌ Certificate issuance failed (exit code: $exit_code)"
         exit 1
     fi
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] ✅ Certificate issued successfully"
 
     if [ "$REPLACE_SYMLINKS" = "true" ]; then
         replace_symlinks "/etc/letsencrypt/live"
+    fi
+    if [ "$CLEAN_ARCHIVE" = "true" ]; then
+        clean_archive
     fi
 }
 
@@ -139,9 +149,6 @@ run_renewal() {
         certbot_cmd="su-exec ${default_unprivileged_user} certbot"
     fi
 
-    debug_print "Running certbot renewal with command: $certbot_cmd"
-
-    # Add -v flag if DEBUG is enabled
     debug_flag=""
     [ "$DEBUG" = "true" ] && debug_flag="-v"
 
@@ -150,7 +157,36 @@ run_renewal() {
         --dns-cloudflare-credentials "$CLOUDFLARE_CREDENTIALS_FILE" \
         --dns-cloudflare-propagation-seconds "$CLOUDFLARE_PROPAGATION_SECONDS" \
         --non-interactive
-    
+    exit_code=$?
+
+    FIRST_DOMAIN=$(echo "$CERTBOT_DOMAINS" | cut -d',' -f1 | tr -d ' ' | sed 's/^\*\.//')
+
+    if [ $exit_code -ne 0 ] || [ ! -f "/etc/letsencrypt/live/$FIRST_DOMAIN/fullchain.pem" ]; then
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] ⚠️ Renewal attempt failed. Re-issuing certificate..."
+        rm -rf "/etc/letsencrypt/live/$FIRST_DOMAIN" "/etc/letsencrypt/renewal/$FIRST_DOMAIN.conf"
+        $certbot_cmd $debug_flag certonly \
+            --dns-cloudflare \
+            --dns-cloudflare-credentials "$CLOUDFLARE_CREDENTIALS_FILE" \
+            --dns-cloudflare-propagation-seconds "$CLOUDFLARE_PROPAGATION_SECONDS" \
+            -d "$CERTBOT_DOMAINS" \
+            --key-type "$CERTBOT_KEY_TYPE" \
+            --email "$CERTBOT_EMAIL" \
+            --server "$CERTBOT_SERVER" \
+            --agree-tos \
+            --non-interactive \
+            --strict-permissions \
+            --preferred-chain="ISRG Root X1"
+        exit_code=$?
+        if [ $exit_code -ne 0 ]; then
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] ❌ Certificate re-issuance failed (exit code: $exit_code)"
+            return $exit_code
+        fi
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] ✅ Certificate re-issued successfully"
+    fi
+
+    if [ "$CLEAN_ARCHIVE" = "true" ]; then
+        clean_archive
+    fi
     if [ "$REPLACE_SYMLINKS" = "true" ]; then
         replace_symlinks "/etc/letsencrypt/live"
     fi
@@ -158,12 +194,17 @@ run_renewal() {
 
 validate_environment_variables() {
     # Validate required environment variables
-    for var in CLOUDFLARE_API_TOKEN CERTBOT_DOMAINS CERTBOT_EMAIL CERTBOT_KEY_TYPE CERTBOT_SERVER CLOUDFLARE_CREDENTIALS_FILE CLOUDFLARE_PROPAGATION_SECONDS; do
+    for var in CERTBOT_DOMAINS CERTBOT_EMAIL CERTBOT_KEY_TYPE CERTBOT_SERVER CLOUDFLARE_CREDENTIALS_FILE CLOUDFLARE_PROPAGATION_SECONDS; do
         if [ -z "$(eval echo \$$var)" ]; then
             echo "Error: $var environment variable is not set"
             exit 1
         fi
     done
+    # CLOUDFLARE_API_TOKEN is only required if the credentials file doesn't exist
+    if [ ! -f "$CLOUDFLARE_CREDENTIALS_FILE" ] && [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+        echo "Error: CLOUDFLARE_API_TOKEN is not set and credentials file $CLOUDFLARE_CREDENTIALS_FILE does not exist"
+        exit 1
+    fi
 }
 
 ################################################################################
@@ -183,35 +224,22 @@ if ! is_default_privileges; then
     configure_uid_and_gid
 fi
 
-if [ "$REPLACE_SYMLINKS" = "true" ]; then
-    configure_windows_file_permissions
-fi
+fix_certbot_permissions
 
-cat <<"EOF"
- ____________________
-< Certbot, activate! >
- --------------------
-        \   ^__^
-         \  (oo)\_______
-            (__)\       )\/\
-                ||----w |
-                ||     ||
-EOF
+echo "=========================================="
+echo "  🚀 Let's Get Encrypted!"
+echo "  🌐 Domain: $CERTBOT_DOMAINS"
+echo "  📧 Email: $CERTBOT_EMAIL"
+echo "  🔑 Key Type: $CERTBOT_KEY_TYPE"
+echo "  ⏰ Renewal Interval: ${RENEWAL_INTERVAL}s"
+echo "  🕒 DNS Wait: ${CLOUDFLARE_PROPAGATION_SECONDS}s"
+echo "=========================================="
 
-echo "🚀 Let's Get Encrypted! 🚀"
-echo "🌐 Domain(s): $CERTBOT_DOMAINS"
-echo "📧 Email: $CERTBOT_EMAIL"
-echo "🌐 Certbot Server: $CERTBOT_SERVER"
-echo "🔑 Key Type: $CERTBOT_KEY_TYPE"
-echo "⏰ Renewal Interval: $RENEWAL_INTERVAL seconds"
-echo "🕒 DNS Propagation Wait: $CLOUDFLARE_PROPAGATION_SECONDS seconds"
-echo "Let's Encrypt, shall we?"
-echo "-----------------------------------------------------------"
-
-# Create Cloudflare configuration file
+# Create Cloudflare configuration file if it doesn't exist
 if [ -f "$CLOUDFLARE_CREDENTIALS_FILE" ]; then
-    echo "Using existing Cloudflare credentials file: $CLOUDFLARE_CREDENTIALS_FILE"
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Using existing Cloudflare credentials: $CLOUDFLARE_CREDENTIALS_FILE"
 else
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Creating Cloudflare credentials file: $CLOUDFLARE_CREDENTIALS_FILE"
     echo "dns_cloudflare_api_token = $CLOUDFLARE_API_TOKEN" > "$CLOUDFLARE_CREDENTIALS_FILE"
     chmod 600 "$CLOUDFLARE_CREDENTIALS_FILE"
     if ! is_default_privileges; then
@@ -227,44 +255,48 @@ if [ $# -gt 0 ]; then
         exec su-exec "${default_unprivileged_user}" "$@"
     fi
 else
-    # Check if certificates already exist to avoid redundant initial issuance
-    FIRST_DOMAIN=$(echo "$CERTBOT_DOMAINS" | cut -d',' -f1 | tr -d ' ')
-    if [ ! -d "/etc/letsencrypt/live/$FIRST_DOMAIN" ]; then
-        echo "No existing certificates found for $FIRST_DOMAIN. Starting initial issuance..."
+    FIRST_DOMAIN=$(echo "$CERTBOT_DOMAINS" | cut -d',' -f1 | tr -d ' ' | sed 's/^\*\.//')
+
+    if [ "$FORCE_CERTONLY" = "true" ]; then
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] 🔧 FORCE_CERTONLY enabled, re-issuing certificate..."
+        rm -rf "/etc/letsencrypt/live/$FIRST_DOMAIN" "/etc/letsencrypt/renewal/$FIRST_DOMAIN.conf"
+        run_certbot
+    elif [ ! -d "/etc/letsencrypt/live/$FIRST_DOMAIN" ]; then
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] No certificates found for $FIRST_DOMAIN, starting initial issuance..."
         run_certbot
     else
-        echo "✅ Certificates already exist for $FIRST_DOMAIN. Skipping initial issuance."
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] ✅ Certificates exist for $FIRST_DOMAIN, running renewal..."
         run_renewal
     fi
 
-    # If RENEWAL_INTERVAL is set to 0, do not attempt to renew certificates and exit immediately
     if [ "$RENEWAL_INTERVAL" = "0" ]; then
-        echo "Let's Encrypt Renewals are disabled because RENEWAL_INTERVAL=0. Running once and exiting..."
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] RENEWAL_INTERVAL=0, exiting..."
         cleanup
     fi
 
+    echo "-----------------------------------------------------------"
     # Infinite loop to keep the container running and periodically check for renewals
     while true; do
-        # POSIX-compliant way to show next run time
         current_timestamp=$(date +%s)
         next_timestamp=$((current_timestamp + RENEWAL_INTERVAL))
         next_run=$(date -r "$next_timestamp" '+%Y-%m-%d %H:%M:%S %z' 2>/dev/null || date '+%Y-%m-%d %H:%M:%S %z')
-        echo "Next certificate renewal check will be at ${next_run}"
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] Next renewal check at ${next_run}"
 
-        # Store PID of sleep process and wait for it
         sleep "$RENEWAL_INTERVAL" &
         sleep_pid=$!
         wait $sleep_pid
         wait_status=$?
 
-        # Check if we received a signal (more portable check)
         case $wait_status in
-        0) : ;; # Normal exit
+        0) : ;;
         *) cleanup ;;
         esac
 
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] Checking certificate renewal..."
         if ! run_renewal; then
-            echo "Error: Certificate renewal failed. Continuing to maintenance loop..."
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] ⚠️ Renewal failed, will retry in ${RENEWAL_INTERVAL}s"
+        else
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] ✅ Renewal successful"
         fi
     done
 fi

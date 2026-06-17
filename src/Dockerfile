@@ -14,7 +14,9 @@ ENV CERTBOT_DOMAINS="" \
     CLOUDFLARE_API_TOKEN="" \
     CLOUDFLARE_CREDENTIALS_FILE="/cloudflare.ini" \
     CLOUDFLARE_PROPAGATION_SECONDS="10" \
+    CLEAN_ARCHIVE=false \
     DEBUG=false \
+    FORCE_CERTONLY=false \
     PUID=0 \
     PGID=0 \
     RENEWAL_INTERVAL=43200 \
@@ -32,5 +34,5 @@ RUN apk update && \
 
 ENTRYPOINT ["/entrypoint.sh"]
 
-HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
-    CMD [ -f "/etc/letsencrypt/live/$(echo "$CERTBOT_DOMAINS" | cut -d',' -f1)/fullchain.pem" ]
+HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=5 \
+    CMD domain="$(echo "$CERTBOT_DOMAINS" | cut -d',' -f1 | sed 's/^\*\.//')" && [ -f "/etc/letsencrypt/live/${domain}/fullchain.pem" ]
