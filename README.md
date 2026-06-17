@@ -27,7 +27,9 @@ The image is based on `certbot/dns-cloudflare:latest`, providing a stable and up
 - No configs needed, this image generates the cloudflare.ini file for you
 - Cloudflare DNS authentication for domain validation
 - Customizable configuration via environment variables
-- Periodic certificate renewal checks
+- Periodic certificate renewal checks with automatic re-issuance on failure
+- Force re-issuance with `FORCE_CERTONLY`
+- Clean old archive certificate files with `CLEAN_ARCHIVE`
 - Windows support (set `REPLACE_SYMLINKS` to `true`)
 - Native Docker health checks to ensure the server is running
 
@@ -58,15 +60,19 @@ The following environment variables can be used to customize the Certbot contain
 |------------------------|---------------------------------------------------------------------|---------------|
 | `CERTBOT_DOMAINS`      | Comma-separated list of domains for which to obtain the certificate | - |
 | `CERTBOT_EMAIL`        | Email address for Let's Encrypt notifications                       | - |
+| `CERTBOT_EXPAND`       | (deprecated) Add `--expand` flag to certbot when adding new domains to an existing certificate. Use `CERTBOT_CERT_NAME` instead | `false` |
+| `CERTBOT_CERT_NAME`    | Explicit certificate name to use with `--cert-name`. Overrides `CERTBOT_EXPAND` | `` |
 | `CERTBOT_KEY_TYPE`     | Type of private key to generate                                     | `ecdsa` |
 | `CERTBOT_SERVER`       | The ACME server URL                                                 | `https://acme-v02.api.letsencrypt.org/directory` |
 | `CLOUDFLARE_API_TOKEN` | Cloudflare API token for DNS authentication (see below how to create one)                         | - |
 | `CLOUDFLARE_CREDENTIALS_FILE` | Path to the Cloudflare credentials file. | `/cloudflare.ini` |
 | `CLOUDFLARE_PROPAGATION_SECONDS` | Wait time (in seconds) after setting DNS TXT records before validation. Useful if DNS propagation is slow. | `10` |
+| `CLEAN_ARCHIVE`       | Remove old certificate archive files keeping only the latest for each type (cert, chain, fullchain, privkey) | `false` |
 | `DEBUG`                | Enable debug mode (prints more information to the console)            | `false`                    |
+| `FORCE_CERTONLY`       | Force re-issuance of the certificate by removing existing files before running certbot | `false` |
 | `PUID`                 | The user ID to run certbot as                                       | `0`                    |
 | `PGID`                 | The group ID to run certbot as                                        | `0`                    |
-| `RENEWAL_INTERVAL`     | Interval between certificate renewal checks. Set to `0` to disable renewals and only run once.                         | 43200 seconds (12 hours) |
+| `RENEWAL_INTERVAL`     | Interval between certificate renewal checks. If renewal fails, the certificate is automatically re-issued. Set to `0` to disable renewals and only run once. | 43200 seconds (12 hours) |
 | `REPLACE_SYMLINKS`     | Replaces symlinks with direct copies of the files they reference (required for Windows) | `false`                    |
 
 ### Creating a Cloudflare API Token

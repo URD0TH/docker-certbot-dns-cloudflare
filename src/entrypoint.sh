@@ -22,15 +22,17 @@ debug_print() {
 }
 
 configure_uid_and_gid() {
-    debug_print "Setting up user/group $PUID:$PGID..."
+    debug_print "Preparing environment for $PUID:$PGID..."
 
     if id -u "${PUID}" >/dev/null 2>&1; then
         old_user=$(id -nu "${PUID}")
+        debug_print "UID ${PUID} already exists for user ${old_user}. Moving to a new UID."
         usermod -u "999${PUID}" "${old_user}"
     fi
 
     if getent group "${PGID}" >/dev/null 2>&1; then
         old_group=$(getent group "${PGID}" | cut -d: -f1)
+        debug_print "GID ${PGID} already exists for group ${old_group}. Moving to a new GID."
         groupmod -g "999${PGID}" "${old_group}"
     fi
 
@@ -111,6 +113,15 @@ run_certbot() {
     debug_flag=""
     [ "$DEBUG" = "true" ] && debug_flag="-v"
 
+    debug_print "Running certbot with command: $certbot_cmd"
+
+    set --
+    if [ -n "$CERTBOT_CERT_NAME" ]; then
+        set -- "$@" --cert-name "$CERTBOT_CERT_NAME"
+    elif [ "$CERTBOT_EXPAND" = "true" ]; then
+        set -- "$@" --expand
+    fi
+
     $certbot_cmd $debug_flag certonly \
         --dns-cloudflare \
         --dns-cloudflare-credentials "$CLOUDFLARE_CREDENTIALS_FILE" \
@@ -122,7 +133,8 @@ run_certbot() {
         --agree-tos \
         --non-interactive \
         --strict-permissions \
-        --preferred-chain="ISRG Root X1"
+        --preferred-chain="ISRG Root X1" \
+        "$@"
     exit_code=$?
     if [ $exit_code -ne 0 ]; then
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] ❌ Certificate issuance failed (exit code: $exit_code)"
